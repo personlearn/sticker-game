@@ -15,7 +15,9 @@ using System.Threading.Tasks;
 /// 见 <see cref="AssignTypes"/>，那条路线同时也被自测当作「可解的证明」复算一遍。
 ///
 /// 结构上延续前两个游戏：瘦场景 + 一个脚本，方块都是「只有数据 + 自己画自己」的哑节点，
-/// 规则和生成算法全部集中在这个文件里。所有图案都是 <c>_Draw</c> 现画的，不依赖任何素材。
+/// 规则和生成算法全部集中在这个文件里。牌面用 <c>assset/yanglegeyang/images</c> 里的
+/// 16 张贴纸图，音乐用同目录 <c>audio</c> 里的两段；素材缺失时自动退回 <see cref="Icons"/>
+/// 里那套现画图案，所以删掉素材也跑得起来。
 /// </summary>
 public partial class SheepGame : Control
 {
@@ -30,6 +32,18 @@ public partial class SheepGame : Control
 
 	/// <summary>关卡进度存档。</summary>
 	private const string ProgressPath = "user://sheep_progress.cfg";
+
+	/// <summary>点击/消除音效（本项目没有这个文件，缺了就静音）。</summary>
+	private const string SfxPath = "res://sfx/ding.wav";
+
+	/// <summary>羊了个羊素材包里的背景音乐（52 秒，循环播放）。</summary>
+	private const string BgmPath = "res://assset/yanglegeyang/audio/a4fcfcfb-d829-4d13-9d2d-2d6c1ea5a5cd.4b58d.mp3";
+
+	/// <summary>素材包里另一段（29 秒），当通关小曲用，播一次。</summary>
+	private const string WinJinglePath = "res://assset/yanglegeyang/audio/baf4b4e8-d38c-453a-9129-fecd42dded85.d3c06.mp3";
+
+	/// <summary>背景音乐平时与通关时的音量（通关时压低，别盖住小曲）。</summary>
+	private const float BgmDb = -15f, BgmDuckDb = -28f;
 
 	// ===================== 关卡 =====================
 
@@ -198,6 +212,8 @@ public partial class SheepGame : Control
 	private readonly List<Tile> _tiles = new();
 	private readonly List<Tile> _slots_ = new();   // 卡槽里的方块，按从左到右的顺序
 	private readonly List<AudioStreamPlayer> _sfxPool = new();
+	private AudioStreamPlayer _bgm = null!;
+	private AudioStreamPlayer _jingle = null!;
 	private int _inPile;                            // 还在棋盘上的方块数
 	private int _sfxIndex;
 	private float _tileSize = 88f;
@@ -276,6 +292,9 @@ public partial class SheepGame : Control
 
 		LoadProgress();
 		BuildSfxPool();
+		BuildMusic();
+		int faces = Icons.LoadFaces();
+		GD.Print($"[Sheep] faces {faces}/{TypeCount} from res://assset/yanglegeyang/images");
 
 		// 装饰层：云、太阳、草坡。纯装饰。
 		_scenery = new SceneryView { ZIndex = ZScenery, ZAsRelative = false };
@@ -740,6 +759,8 @@ public partial class SheepGame : Control
 		_seed = seed != 0 ? seed : (int)(Time.GetTicksUsec() & 0x7fffffff);
 
 		ClearBoard();
+		_jingle.Stop();
+		_bgm.VolumeDb = BgmDb;
 		_types = Levels[_levelIndex].Types;
 		var data = BuildGeometry(_seed);
 		var route = GenerateBoard(data, _genCap, _seed, _types);
@@ -1116,6 +1137,9 @@ public partial class SheepGame : Control
 			first ? "★ 首次通关" : "这关之前已经过了",
 			"继续挑战下一关吧");
 		PlaySfx(1.5f, -3f);
+		_jingle.Stop();
+		_jingle.Play();
+		_bgm.VolumeDb = BgmDuckDb;
 		GD.Print($"[Sheep] WIN level {_levelIndex + 1} picks={_picks} unlocked={_unlocked}");
 	}
 
@@ -1373,6 +1397,8 @@ public partial class SheepGame : Control
 	{
 		_phase = Phase.Setup;
 		ClearBoard();
+		_jingle.Stop();
+		_bgm.VolumeDb = BgmDb;
 		_setup.Visible = true;
 		_dim.Visible = false;
 		_slotFrames.Visible = false;
@@ -1569,13 +1595,44 @@ public partial class SheepGame : Control
 	/// <summary>3 个播放器轮流用：连点时同一瞬间可以叠几个声音，不会互相打断。</summary>
 	private void BuildSfxPool()
 	{
-		var stream = GD.Load<AudioStream>("res://sfx/ding.wav");
+		// 项目里没有专门的点击音效文件，缺了就静音（和其余游戏一致，不让 GD.Load 在日志里报错）。
+		if (!ResourceLoader.Exists(SfxPath))
+			return;
+		var stream = GD.Load<AudioStream>(SfxPath);
 		for (int i = 0; i < 3; i++)
 		{
 			var p = new AudioStreamPlayer { Stream = stream };
 			AddChild(p);
 			_sfxPool.Add(p);
 		}
+	}
+
+	/// <summary>
+	/// 背景音乐 + 通关小曲。素材缺失就只是没声音，不影响玩法（和 <see cref="BuildSfxPool"/> 一个原则）。
+	/// </summary>
+	private void BuildMusic()
+	{
+		_bgm = new AudioStreamPlayer { VolumeDb = BgmDb };
+		if (ResourceLoader.Exists(BgmPath))
+		{
+			_bgm.Stream = GD.Load<AudioStream>(BgmPath);
+			if (_bgm.Stream is AudioStreamMP3 mp3)
+				mp3.Loop = true;
+		}
+		else
+		{
+			GD.PushWarning($"[Sheep] bgm missing: {BgmPath}");
+		}
+		AddChild(_bgm);
+		if (_bgm.Stream != null)
+			_bgm.Play();
+
+		_jingle = new AudioStreamPlayer { VolumeDb = -5f };
+		if (ResourceLoader.Exists(WinJinglePath))
+			_jingle.Stream = GD.Load<AudioStream>(WinJinglePath);
+		else
+			GD.PushWarning($"[Sheep] win jingle missing: {WinJinglePath}");
+		AddChild(_jingle);
 	}
 
 	private void ShowToast(string msg)
@@ -1758,7 +1815,7 @@ public partial class SheepGame : Control
 			}
 
 			DrawStyleBox(Icons.TileBox, new Rect2(-h, -h, SizePx, SizePx));
-			Icons.Draw(this, TypeIdx, Vector2.Zero, h * 0.62f);
+			Icons.DrawFace(this, TypeIdx, Vector2.Zero, SizePx);
 		}
 	}
 
@@ -1799,16 +1856,75 @@ public partial class SheepGame : Control
 		}
 	}
 
-	// ===================== 图案（16 种，全部现画）=====================
+	// ===================== 图案（16 种）=====================
 	//
-	// 和原版一样是 16 种：草、胡萝卜、玉米、木头、羊毛、水滴、火焰、剪刀、
-	// 手套、水桶、线团、瓶子、铃铛、蘑菇、叶子、石头。
-	// 全部用 DrawXxx 画出来，不需要任何素材文件。
-	// 画的时候统一用「以方块中心为原点、半径 1 的单位坐标」，
+	// 牌面优先用素材包里的 16 张贴纸图（assset/yanglegeyang/images，120×135，
+	// 顺序见 FacePaths：草、胡萝卜、玉米、木头、羊毛、刷子、火、钳子、手套、水桶、
+	// 线团、奶罐、铃铛、白菜、干草、草叉）。素材缺失时退回下面那套现画图案，
+	// 于是「有素材 = 贴纸风，没素材 = 手绘风」两种都能玩。
+	//
+	// 现画那套统一用「以方块中心为原点、半径 1 的单位坐标」，
 	// 外面传进来的 s 就是单位长度，因此同一份画法能同时用在棋盘（大）和卡槽（小）上。
 
 	private static class Icons
 	{
+		/// <summary>按 <see cref="Tile.TypeIdx"/> 索引的牌面贴图；没加载到的位置保持 null（走现画兜底）。</summary>
+		public static readonly Texture2D?[] Faces = new Texture2D?[TypeCount];
+
+		/// <summary>16 张素材图，下标就是图案编号（顺序和原版那 16 种一一对应）。</summary>
+		private static readonly string[] FacePaths =
+		{
+			"res://assset/yanglegeyang/images/a83c6631-caac-4314-b250-010a08e8666a.ed57e.png", // 0 草
+			"res://assset/yanglegeyang/images/1d16f94b-6beb-44da-b342-cfe14c4aadc4.2efdc.png", // 1 胡萝卜
+			"res://assset/yanglegeyang/images/78623e59-a225-4e4d-91c6-01ad3525bb39.58123.png", // 2 玉米
+			"res://assset/yanglegeyang/images/3df2e837-8170-42c9-a9d2-e5e0ff3bd16d.11468.png", // 3 木头
+			"res://assset/yanglegeyang/images/ba36c6cd-98ce-4519-ac59-13e08c755f76.0982e.png", // 4 羊毛
+			"res://assset/yanglegeyang/images/2866503c-5568-44df-9a03-04e88b1e6aab.2c781.png", // 5 刷子
+			"res://assset/yanglegeyang/images/7990979d-37c9-46d6-8156-6a59262e3f51.31cad.png", // 6 火
+			"res://assset/yanglegeyang/images/748d6b2c-4503-4a83-9ec9-37260cbc01fa.c0399.png", // 7 钳子
+			"res://assset/yanglegeyang/images/77b2cb1a-41dc-4f10-a6a3-2fc37996ca7d.1285a.png", // 8 手套
+			"res://assset/yanglegeyang/images/f854438e-5ff9-4598-ae3b-9bbf9b27f516.8b7fc.png", // 9 水桶
+			"res://assset/yanglegeyang/images/7d8e3906-c907-4da5-a5ad-92adf805cd1b.7b8f0.png", // 10 线团
+			"res://assset/yanglegeyang/images/b7668089-e879-48fe-8389-9104dd3f93df.688ac.png", // 11 奶罐
+			"res://assset/yanglegeyang/images/fb61edf4-141f-4f35-a808-fd6d613178a5.70326.png", // 12 铃铛
+			"res://assset/yanglegeyang/images/4fac48d1-ba51-4a13-a98d-7857fee383aa.26f09.png", // 13 白菜
+			"res://assset/yanglegeyang/images/b572abf0-3b85-463c-9a3b-e0158b143939.72117.png", // 14 干草
+			"res://assset/yanglegeyang/images/6b6198b0-0ece-460f-940d-9bd4834d5d75.0e4b3.png", // 15 草叉
+		};
+
+		/// <summary>把 16 张牌面贴图加载进来，返回成功几张。缺哪张就哪张退回现画。</summary>
+		public static int LoadFaces()
+		{
+			int ok = 0;
+			for (int i = 0; i < FacePaths.Length && i < Faces.Length; i++)
+			{
+				if (!ResourceLoader.Exists(FacePaths[i]))
+					continue;
+				Faces[i] = GD.Load<Texture2D>(FacePaths[i]);
+				if (Faces[i] != null)
+					ok++;
+			}
+			return ok;
+		}
+
+		/// <summary>
+		/// 画一张牌面：有贴图就等比缩放塞进方块中央（长宽比不变），没有就调现画的 <see cref="Draw"/>。
+		/// <paramref name="size"/> 是方块边长。
+		/// </summary>
+		public static void DrawFace(CanvasItem ci, int type, Vector2 c, float size)
+		{
+			var tex = Faces[type % Faces.Length];
+			if (tex == null)
+			{
+				Draw(ci, type, c, size * 0.31f);
+				return;
+			}
+			Vector2 ts = tex.GetSize();
+			float k = Mathf.Min(size * 0.86f / ts.X, size * 0.86f / ts.Y);
+			Vector2 d = ts * k;
+			ci.DrawTextureRect(tex, new Rect2(c - d * 0.5f, d), false);
+		}
+
 		/// <summary>棋盘上的方块底：奶油色 + 棕色描边。</summary>
 		public static readonly StyleBoxFlat TileBox = MakeBox(new Color("#fdf6e4"), new Color("#a9773c"), 12, 4);
 
