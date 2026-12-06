@@ -98,19 +98,27 @@ public partial class SheepGame : Control
 		/// 3 = 三张同款连着拿（最松，答案一眼能看懂）；5 = 五组交错着拿（越紧，留给玩家的余量越少）。
 		/// </summary>
 		public int GenCap;
+
+		/// <summary>
+		/// 底部「单独两摞」各叠几张（0 = 不要）。
+		/// 这两摞摆在主棋盘下沿外的一左一右，同一位置往上一张压一张，只有最上面那张露整张脸，
+		/// 下面的各露一条边——得先挖开上面那张才能拿下面的。原版第二关底部就有这么两摞。
+		/// </summary>
+		public int PileDepth;
 	}
 
 	/// <summary>
 	/// 五关的难度阶梯。四个维度<b>同时</b>往上走，而且第一关刻意做得非常小：
 	/// <code>
-	/// 关  图案   方块   层   交错
-	/// 1    6种    18    2    3
-	/// 2    8种    30    3    3
-	/// 3   10种    45    3    4
-	/// 4   12种    60    4    4
-	/// 5   16种    84    4    5
+	/// 关  图案   方块   层   交错   底部两摞
+	/// 1    6种    18    2    3      -
+	/// 2    8种    36    3    3     4 + 4
+	/// 3   10种    48    3    4     5 + 5
+	/// 4   12种    66    4    4     6 + 6
+	/// 5   16种    87    4    5     7 + 7
 	/// </code>
-	/// 张数都刻意凑成「3 的倍数」，而且「组数 ≥ 图案种类数」——这样每种图案至少能出现一组，
+	/// 方块数是「层表铺满 − 穿洞抽掉的 − 补成 3 的倍数时拿掉的 + 底部两摞」，所以只能按生成结果写实测值；
+	/// 张数都凑成「3 的倍数」，而且「组数 ≥ 图案种类数」——这样每种图案至少能出现一组，
 	/// 玩家在这一关里见得到全部图案，不会出现「有一种图案从头到尾没露面」的怪事。
 	/// 层数不用封顶：方块大小一致，遮挡关系只由层表决定，叠多少层都不会出问题。
 	/// </summary>
@@ -118,28 +126,28 @@ public partial class SheepGame : Control
 	{
 		new LevelDef
 		{
-			Name = "初见", GenCap = 3, Holes = 0, Types = 6,
+			Name = "初见", GenCap = 3, Holes = 0, Types = 6, PileDepth = 0,
 			Layers = new (int, int)[] { (4, 3), (3, 2) },                        // 12+6 = 18 张
 		},
 		new LevelDef
 		{
-			Name = "小坡", GenCap = 3, Holes = 1, Types = 8,
-			Layers = new (int, int)[] { (4, 4), (3, 3), (3, 2) },                // 16+9+6-1 = 30 张
+			Name = "小坡", GenCap = 3, Holes = 1, Types = 8, PileDepth = 4,
+			Layers = new (int, int)[] { (4, 4), (3, 3), (3, 2) },                // 16+9+6 = 31 → 抽洞后 28，+两摞 = 36
 		},
 		new LevelDef
 		{
-			Name = "叠塔", GenCap = 4, Holes = 3, Types = 10,
-			Layers = new (int, int)[] { (5, 4), (4, 4), (4, 3) },                // 20+16+12-3 = 45 张
+			Name = "叠塔", GenCap = 4, Holes = 3, Types = 10, PileDepth = 5,
+			Layers = new (int, int)[] { (5, 4), (4, 4), (4, 3) },                // 20+16+12 = 48 → 抽洞后 38，+两摞 = 48
 		},
 		new LevelDef
 		{
-			Name = "高台", GenCap = 4, Holes = 2, Types = 12,
-			Layers = new (int, int)[] { (5, 5), (4, 4), (4, 3), (3, 3) },        // 25+16+12+9-2 = 60 张
+			Name = "高台", GenCap = 4, Holes = 2, Types = 12, PileDepth = 6,
+			Layers = new (int, int)[] { (5, 5), (4, 4), (4, 3), (3, 3) },        // 25+16+12+9 = 62 → 抽洞后 54，+两摞 = 66
 		},
 		new LevelDef
 		{
-			Name = "羊王", GenCap = 5, Holes = 3, Types = 16,
-			Layers = new (int, int)[] { (6, 5), (5, 5), (5, 4), (4, 3) },        // 30+25+20+12-3 = 84 张
+			Name = "羊王", GenCap = 5, Holes = 3, Types = 16, PileDepth = 7,
+			Layers = new (int, int)[] { (6, 5), (5, 5), (5, 4), (4, 3) },        // 30+25+20+12 = 87 → 抽洞后 73，+两摞 = 87
 		},
 	};
 
@@ -417,18 +425,25 @@ public partial class SheepGame : Control
 		int total = 0;
 		foreach (var (c, r) in ls)
 			total += c * r;
-		int holes = Mathf.Min(Levels[levelIndex].Holes, Mathf.Max(0, total - 3));
+		// 每个洞是「一竖到底」，大约每层抽走一张（层少时抽得少）；只是估算，显示成「约」。
+		int holes = Mathf.Min(Levels[levelIndex].Holes, Mathf.Max(0, total / 4));
 		int genCap = Levels[levelIndex].GenCap + DiffCapDelta(diff);
-		return $"{ls.Count} 层 · {Levels[levelIndex].Types} 种图案 · 约 {total - holes} 块 · 交错 {genCap}";
+		int pile = Levels[levelIndex].PileDepth;
+		string pileText = pile > 0 ? $" · 底部 2 摞×{pile}" : "";
+		return $"{ls.Count} 层 · {Levels[levelIndex].Types} 种图案 · " +
+			   $"约 {Mathf.Max(3, total - holes * ls.Count + pile * 2)} 块 · 交错 {genCap}{pileText}";
 	}
 
 	/// <summary>
 	/// 摆出这一关的堆叠：每一层的格子、层与层之间的错位、然后随机挖几个洞。
 	///
-	/// 层与层之间的错位有讲究：要让「下层的每一张都被上层压住」，相邻两层必须错开半格。
-	/// 尺寸缩水的那一步必须往正方向错（错反了最边上那张就露出来了），
-	/// 尺寸没变的那一步则来回摆——一直往同一个方向错，塔会越飘越偏，最后飘出屏幕。
-	/// 挖洞是故意的：不挖洞的话只有最顶上一层能点，玩家几乎没有选择余地。
+	/// 层与层之间的错位是「堆叠感」的来源：上层相对下层<b>只挪一小步</b>（不到 1/5 张牌），
+	/// 下面那张的边就会从上面那张底下露出来，一眼能看出是一摞牌压在另一摞上。
+	/// 以前这里是「错半格」：上下两层正好拼成一整张平面，看着像一个平铺的方阵，
+	/// 完全没有原版那种一摞卡片的感觉（用户实测反馈过）。
+	/// 每层的错位方向是随机的，看起来像随手摞上去的，而不是拿尺子对齐的。
+	/// 挖洞是故意的：不挖洞的话只有最顶上一层能点，玩家几乎没有选择余地；
+	/// 洞还会让下面那层的图案从缝里露出来，正是原版那种「半隐半现」的样子。
 	/// </summary>
 	private List<TileData> BuildGeometry(int seed)
 	{
@@ -438,19 +453,16 @@ public partial class SheepGame : Control
 		int n = _layers.Count;
 
 		// ① 每一层相对基准的错位（单位 = 格子边长）
+		//    底层对齐基准，上面每层随机挪一点（±1/5 张牌以内）。
+		const float Stagger = 0.18f;
 		var offX = new float[n];
 		var offY = new float[n];
-		float ox = 0f, oy = 0f;
 		for (int k = 0; k < n; k++)
 		{
-			offX[k] = ox;
-			offY[k] = oy;
-			if (k == n - 1)
-				break;
-			int dc = _layers[k].C - _layers[k + 1].C;
-			int dr = _layers[k].R - _layers[k + 1].R;
-			ox += dc > 0 ? 0.5f : (ox > 0f ? -0.5f : 0.5f);
-			oy += dr > 0 ? 0.5f : (oy > 0f ? -0.5f : 0.5f);
+			if (k == 0)
+				continue;
+			offX[k] = ((float)rng.NextDouble() * 2f - 1f) * Stagger;
+			offY[k] = ((float)rng.NextDouble() * 2f - 1f) * Stagger;
 		}
 
 		// ② 先按「1 格 = 1 单位」摆一遍，量出整体多大，再回填格子边长。
@@ -466,19 +478,40 @@ public partial class SheepGame : Control
 		if (cells.Count < 3)
 			return new List<TileData>();
 
-		// ③ 挖洞：只从非底层挖（挖底层的洞，玩家看不见，白挖）
-		int holes = Mathf.Clamp(Levels[_levelIndex].Holes, 0, Mathf.Max(0, cells.Count - 3));
-		for (int i = 0; i < holes; i++)
+		// ③ 挖洞：选最上层的一格，把这个位置**每一层**的牌都抽掉，于是草地上会透出一个
+		//    「一眼看到底」的方孔——这就是原版牌堆轮廓不规则、能从缝里看见背景的那种感觉。
+		//    洞只从最上层挑：最上层是各层的交集，保证每一层在这个位置都有牌，洞才真的穿得透。
+		int holes = Mathf.Clamp(Levels[_levelIndex].Holes, 0, Mathf.Max(0, cells.Count / 4));
+		for (int h = 0; h < holes; h++)
 		{
-			var pick = PickRandomCell(cells, rng, 1, int.MaxValue);
-			if (pick.L < 0)
+			var seedCell = PickRandomCell(cells, rng, n - 1, n - 1);
+			if (seedCell.L < 0)
 				break;
-			cells.Remove(pick);
+			var (sc, sr) = _layers[seedCell.L];
+			float tx = offX[seedCell.L] + seedCell.I - (sc - 1) * 0.5f;
+			float ty = offY[seedCell.L] + seedCell.J - (sr - 1) * 0.5f;
+
+			int removed = 0;
+			for (int L = 0; L < n; L++)
+			{
+				var (c, r) = _layers[L];
+				// 这一层哪个格子的中心和洞的位置最接近（各层格子数不同、错位也不同）
+				int bi = Mathf.RoundToInt(tx - offX[L] + (c - 1) * 0.5f);
+				int bj = Mathf.RoundToInt(ty - offY[L] + (r - 1) * 0.5f);
+				if (bi < 0 || bi >= c || bj < 0 || bj >= r)
+					continue;
+				if (cells.Remove((L, bi, bj)))
+					removed++;
+			}
+			if (removed == 0)
+				break;
 		}
 
-		// ④ 补到 3 的倍数：差 0~2 块时从最底层拿走。
+		// ④ 补到 3 的倍数：差 0~2 块时从最底层拿走（底部两摞马上要加进来，一起算）。
 		//    底层被上面压着，拿走既看不出来，也不会让任何一张变得可点（可点与否只看上面有没有东西）。
-		while (cells.Count % 3 != 0)
+		int pileDepth = Levels[_levelIndex].PileDepth;
+		int pileTotal = pileDepth * 2;
+		while ((cells.Count + pileTotal) % 3 != 0)
 		{
 			var pick = PickRandomCell(cells, rng, 0, 0);
 			if (pick.L < 0)
@@ -499,13 +532,26 @@ public partial class SheepGame : Control
 			minX = Mathf.Min(minX, x); maxX = Mathf.Max(maxX, x);
 			minY = Mathf.Min(minY, y); maxY = Mathf.Max(maxY, y);
 		}
+
+		// 底部两摞：摆在主棋盘下沿外的一左一右，同一位置往上叠，每张往下错开一点点，
+		// 于是只有最上面那张露整张脸、下面几张各露一条边（原版第二关底部那两摞牌）。
+		const float PileStagger = 0.06f;
+		float pileX0 = minX + 0.8f, pileX1 = maxX - 0.8f;
+		float pileTopY = maxY + 1.12f;
+		if (pileDepth > 0)
+		{
+			maxY = pileTopY + (pileDepth - 1) * PileStagger;   // 这摞是往下长的，整体范围要算上
+			minX = Mathf.Min(minX, pileX0 - 0.5f);
+			maxX = Mathf.Max(maxX, pileX1 + 0.5f);
+		}
+
 		float spanX = maxX - minX + 1f;
 		float spanY = maxY - minY + 1f;
 		_tileSize = Mathf.Clamp(Mathf.Floor(Mathf.Min(BoardW / spanX, BoardH / spanY)), TileMin, TileMax);
 		float midX = (minX + maxX) * 0.5f;
 		float midY = (minY + maxY) * 0.5f;
 
-		var tiles = new List<TileData>(cells.Count);
+		var tiles = new List<TileData>(cells.Count + pileTotal);
 		foreach (var (L, i, j) in cells)
 		{
 			var (c, r) = _layers[L];
@@ -518,6 +564,25 @@ public partial class SheepGame : Control
 					BoardCx + (offX[L] + i - (c - 1) * 0.5f - midX) * _tileSize,
 					BoardCy + (offY[L] + j - (r - 1) * 0.5f - midY) * _tileSize),
 			});
+		}
+
+		// i = 0 是最底下那张（层号最小、最先画），越往上位置越高、层号越大；
+		// 最上面那张不偏移，露整张脸，也是这一摞里唯一能点的。
+		for (int p = 0; p < 2 && pileDepth > 0; p++)
+		{
+			float px = p == 0 ? pileX0 : pileX1;
+			for (int i = 0; i < pileDepth; i++)
+			{
+				float y = pileTopY + (pileDepth - 1 - i) * PileStagger;
+				tiles.Add(new TileData
+				{
+					Layer = n + i,
+					Size = _tileSize,
+					Pos = new Vector2(
+						BoardCx + (px - midX) * _tileSize,
+						BoardCy + (y - midY) * _tileSize),
+				});
+			}
 		}
 		return tiles;
 	}
@@ -1105,8 +1170,9 @@ public partial class SheepGame : Control
 	/// 刷新「哪些能点」的视觉：被压住的整体压暗一档。
 	///
 	/// 调暗的幅度是个平衡：太暗 → 下面那些牌明明露着大半却认不出图案，
-	/// 玩家就没法规划；太亮 → 分不清哪张能点。0.70 时被压住的牌图案仍然清楚，
-	/// 而和全亮的可点牌一比就能一眼分开。
+	/// 玩家就没法规划；太亮 → 分不清哪张能点。
+	/// 错位堆叠之后，被压住的牌大多只露一条边，压得太狠会把这些边糊成一片，
+	/// 所以用 0.82 这一档：图案仍然清楚，和全亮的可点牌并排也能一眼分开。
 	/// </summary>
 	private void RefreshFreeState()
 	{
@@ -1114,7 +1180,7 @@ public partial class SheepGame : Control
 		{
 			if (!GodotObject.IsInstanceValid(t) || t.InSlot || t.Cleared)
 				continue;
-			t.Modulate = _coverCount[t.Index] == 0 ? Colors.White : new Color(0.70f, 0.68f, 0.64f);
+			t.Modulate = _coverCount[t.Index] == 0 ? Colors.White : new Color(0.82f, 0.80f, 0.76f);
 		}
 	}
 
@@ -1803,6 +1869,16 @@ public partial class SheepGame : Control
 			float h = SizePx * 0.5f;
 			bool onBoard = !InSlot && !Cleared;
 
+			// 牌是有厚度的：先在下面垫一层深色「侧面」再加一条很淡的投影，
+			// 一层层摞起来时才看得出前后关系（纯平面白框看着像贴纸平铺，不像一摞牌）。
+			float th = Mathf.Max(2f, SizePx * 0.04f);
+			if (onBoard)
+			{
+				DrawStyleBox(Icons.TileShadow,
+					new Rect2(-h + th * 1.4f, -h + th * 2.2f, SizePx, SizePx));
+				DrawStyleBox(Icons.TileSide, new Rect2(-h, -h + th, SizePx, SizePx));
+			}
+
 			// 书页叠边：这一张把下面那张**整张盖住**了，就在右下方画出错开的一两道边，
 			// 看上去就是一叠摞起来的书页。正好只出现在「两张完全重合」的地方。
 			// （位置挪不动，只能画——原因写在 StackLip 的注释里。）
@@ -1937,6 +2013,14 @@ public partial class SheepGame : Control
 		/// <summary>书页叠边：露在下面那几张牌边缘上的一道浅棕卡片边。</summary>
 		public static readonly StyleBoxFlat StackEdge =
 			MakeBox(new Color("#e3cda4"), new Color("#a9773c"), 12, 3);
+
+		/// <summary>牌的「侧面」：垫在牌面下面、向下错开一点，做出卡片的厚度。</summary>
+		public static readonly StyleBoxFlat TileSide =
+			MakeBox(new Color("#c9a878"), new Color("#8a5f2c"), 12, 4);
+
+		/// <summary>牌下面的淡投影，让摞起来的牌有前后层次。</summary>
+		public static readonly StyleBoxFlat TileShadow =
+			MakeBox(new Color(0.15f, 0.12f, 0.05f, 0.22f), Colors.Transparent, 12, 0);
 
 		private static StyleBoxFlat MakeBox(Color bg, Color border, int radius, int width)
 		{
@@ -2402,6 +2486,7 @@ public partial class SheepGame : Control
 			StartLevel(lv, Diff.Normal, DefaultSlots, 5000 + lv);
 			float minSize = float.MaxValue, maxSize = 0f;
 			int stacked = 0, clickable = 0, accounted = 0, badged = 0;
+			int pileTiles = 0, pileTopFree = 0;
 			foreach (var t in _tiles)
 			{
 				minSize = Mathf.Min(minSize, t.SizePx);
@@ -2413,11 +2498,23 @@ public partial class SheepGame : Control
 					clickable++;
 				if (_hiders[t.Index].Count > 0)
 					stacked++;
+				// 底部两摞的层号在层表之后，单独数一下：张数要够，而且正好两摞各只露一张
+				if (t.Layer >= _layers.Count)
+				{
+					pileTiles++;
+					if (_coverCount[t.Index] == 0)
+						pileTopFree++;
+				}
 			}
+			int wantPile = Levels[lv].PileDepth;
+			bool pileOk = wantPile == 0
+				? pileTiles == 0
+				: pileTiles == wantPile * 2 && pileTopFree == 2;
 			bool ok = maxSize - minSize < 0.01f && accounted == _hiddenTiles &&
-					  (_hiddenTiles == 0 || badged > 0) && stacked > 0;
+					  (_hiddenTiles == 0 || badged > 0) && stacked > 0 && pileOk;
 			GD.Print($"[SELFTEST] 第 {lv + 1} 关牌堆: 共 {_tiles.Count} 块 · 可点 {clickable} 张 · " +
 					 $"方块边长全部 {minSize:F0}px · 有牌压着 {stacked} 张 · " +
+					 $"底部两摞 {pileTiles} 张（露 {pileTopFree} 张）· " +
 					 $"完全重叠（整张被盖住）{_hiddenTiles} 张（其中上面两层 {_hiddenTop} 张）· " +
 					 $"画了书页叠边 {badged} 张（记账 {accounted}）-> {ok}");
 			if (!ok) fails++;
@@ -2477,21 +2574,22 @@ public partial class SheepGame : Control
 		GD.Print($"[SELFTEST] 命中判定取最上面那张: {hitOk}");
 		if (!hitOk) fails++;
 
-		// 凑齐三张同图案 → 自动消掉
+		// 凑齐三张同图案 → 自动消掉：照生成器给的通关路线点，途中必然凑出三连消。
+		// （不能只找「此刻有 3 张同款都能点」——错位堆叠之后，同一刻往往只有一两张露着，
+		//   所以改成沿路线点到第一次消掉为止，这才是玩家真实会遇到的情形。）
 		StartLevel(0, Diff.Normal, DefaultSlots, 4242);
 		await Wait(0.15);
-		int triType = FindTypeWithThreeFree();
-		if (triType >= 0)
+		var triRoute = (int[])_route.Clone();
+		int triClicks = 0;
+		while (triClicks < triRoute.Length && _phase == Phase.Play && _clearedTriples == 0)
 		{
-			for (int i = 0; i < 3; i++)
-			{
-				var t = FindFreeTileOfType(triType);
-				if (t != null)
-					PickTile(t);
-			}
+			if (!PickTile(_tiles[triRoute[triClicks]]))
+				break;
+			triClicks++;
 		}
-		bool matchOk = triType >= 0 && SlotUsed == 0 && _clearedTriples == 1;
-		GD.Print($"[SELFTEST] 三张同款自动消: type={triType} 消掉 {_clearedTriples} 组, 卡槽 {SlotUsed} -> {matchOk}");
+		bool matchOk = _clearedTriples == 1;
+		GD.Print($"[SELFTEST] 三张同款自动消: 点了 {triClicks} 张后消掉 {_clearedTriples} 组, " +
+				 $"卡槽 {SlotUsed} -> {matchOk}");
 		if (!matchOk) fails++;
 
 		// ⑥ 输：一路点不同类型的，把卡槽塞满
@@ -2705,31 +2803,6 @@ public partial class SheepGame : Control
 			}
 			return t;
 		}
-		return null;
-	}
-
-	/// <summary>找出「此刻有 3 张都能点」的图案（用来验证三张同款会自动消）。</summary>
-	private int FindTypeWithThreeFree()
-	{
-		var seen = new int[TypeCount];
-		foreach (var t in _tiles)
-		{
-			if (!GodotObject.IsInstanceValid(t) || t.InSlot || t.Cleared || !IsFree(t))
-				continue;
-			seen[t.TypeIdx]++;
-		}
-		for (int t = 0; t < TypeCount; t++)
-			if (seen[t] >= 3)
-				return t;
-		return -1;
-	}
-
-	private Tile? FindFreeTileOfType(int type)
-	{
-		foreach (var t in _tiles)
-			if (GodotObject.IsInstanceValid(t) && !t.InSlot && !t.Cleared &&
-				t.TypeIdx == type && IsFree(t))
-				return t;
 		return null;
 	}
 
