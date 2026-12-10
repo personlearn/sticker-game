@@ -27,8 +27,12 @@ using System.Threading.Tasks;
 ///
 /// 结构上和扫雷一致：一个脚本装下全部逻辑与绘制，场景文件里只有骨架节点；
 /// 所有图形都是 _Draw 现画的，花色也是矢量画出来的（不指望字体里有 ♠♥♣♦ 这几个码位）。
+///
+/// 本场景实现 <see cref="IResumable"/>：切后台被系统杀掉能从原局面接回来；
+/// 另外自己还留一份 <c>user://spider_save.json</c>，所以<b>误按返回键回首页再进来</b>
+/// 也能在设置面板点「继续上一局」把牌局捡回来。
 /// </summary>
-public partial class SpiderGame : Control
+public partial class SpiderGame : Control, IResumable
 {
 	// ================= 可调参数 =================
 
@@ -114,6 +118,12 @@ public partial class SpiderGame : Control
 	private int _score, _moves;
 	private float _cw = 65f, _ch = 94f;                   // 牌宽 / 牌高（按屏宽算出来）
 	private Vector2 _flyFrom;                             // 发牌动画的起点（发牌按钮那一带）
+
+	// 续玩相关
+	private const string SavePath = "user://spider_save.json";
+	private const string SavePathTest = "user://spider_save_selftest.json";
+	private bool _liveGame;                               // 手上有一局还没打完（设置面板据此显示「继续」）
+	private Godot.Collections.Dictionary? _pendingSave;   // 从本地存档读到、还没被点「继续」的那局
 
 	// 当前这一局的进行态
 	private bool _dealing;                                // 发牌动画进行中（此间不接受操作）
@@ -259,9 +269,239 @@ public partial class SpiderGame : Control
 		GD.Print($"[Spider] ready. best={DescribeBest()} selftest={SelftestFlag.Describe()}");
 
 		if (SelftestFlag.Read() == SelftestFlag.TokenSpider)
+		{
 			_ = RunSelfTestAsync();
-		else
-			ShowSetup();
+			return;
+		}
+
+		// ① 上次被系统杀掉（冷启动）：直接把牌局接回来，玩家看到的就是原来那桌牌
+		if (ResumeState.TryRestore(this, out var saved))
+		{
+			Restore(saved);
+			return;
+		}
+
+		// ② 从游戏里误按「返回」回了首页再进来：本地存档还在，
+		//    不强行跳进去，交给设置面板的「继续上一局」，玩家可以自己选接着打还是换难度
+		if (TryLoadLocal(SavePath, out var local))
+			_pendingSave = local;
+
+		ShowSetup();
+	}
+
+	// ===================== 续玩：快照 / 恢复 =====================
+
+	/// <summary>
+	/// 纯数据快照。没开局 / 已分出胜负（通关或走不动）都返回空字典 = 不写盘。
+	/// <para>
+	/// 每张牌只存一个 int：<c>花色 &lt;&lt; 4 | 点数</c>；牌列里存的是牌号（0..103）。
+	/// 不存种子再重造牌堆 —— 那样以后改了造牌逻辑，老存档就会静默变成另一副牌；
+	/// 存实际牌面虽然多几百字节，但「存的是什么，回来的就是什么」。
+	/// </para>
+	/// <para>
+	/// 撤销栈（<c>_history</c>）<b>不存</b>：一局最多攒 200 步，光它就几百 KB，
+	/// 而 ResumeState 每 12 秒写一次盘，太亏。恢复后只能从当前这步往后撤。
+	/// </para>
+	/// </summary>
+	public Godot.Collections.Dictionary Snapshot()
+	{
+		// 判据用 _liveGame（有一局没打完）而不是 _phase：玩家点「换难度」把设置面板打开时
+		// _phase 是 Setup，但那局牌还摊在桌上，照样得存。
+		if (!_liveGame || _phase == Phase.Win || _phase == Phase.Stuck)
+			return new Godot.Collections.Dictionary();
+		if (TableCards() == 0 && _stock.Count == 0)
+			return new Godot.Collections.Dictionary();
+
+		var cards = new Godot.Collections.Array();
+		var up = new Godot.Collections.Array();
+		for (int id = 0; id < Total; id++)
+		{
+			cards.Add((_suit[id] << 4) | _rank[id]);
+			up.Add(_up[id]);
+		}
+
+		var cols = new Godot.Collections.Array();
+		for (int c = 0; c < Cols; c++)
+		{
+			var col = new Godot.Collections.Array();
+			foreach (int id in _cols[c])
+				col.Add(id);
+			cols.Add(col);
+		}
+
+		var stock = new Godot.Collections.Array();
+		foreach (int id in _stock)
+			stock.Add(id);
+
+		var foundation = new Godot.Collections.Array();
+		foreach (int suit in _foundation)
+			foundation.Add(suit);
+
+		var picks = new Godot.Collections.Array();
+		foreach (int p in _stockPick)
+			picks.Add(p);
+
+		return new Godot.Collections.Dictionary
+		{
+			{ "v", 1 },
+			{ "level", _levelIndex },
+			{ "picks", picks },
+			{ "cards", cards },
+			{ "up", up },
+			{ "cols", cols },
+			{ "stock", stock },
+			{ "foundation", foundation },
+			{ "score", _score },
+			{ "moves", _moves },
+		};
+	}
+
+	/// <summary>
+	/// 用快照恢复现场。先按难度正常开一局（几何 / HUD / 按钮可见性都由它算好），
+	/// 再把牌面、摆放、分数覆盖回去 —— 不在这里另写一套「直接摆节点」的代码。
+	/// </summary>
+	public void Restore(Godot.Collections.Dictionary data)
+	{
+		int level = Mathf.Clamp(ResumeState.Int(data, "level", 0), 0, Levels.Length - 1);
+		var cards = ResumeState.Arr(data, "cards");
+		var cols = ResumeState.Arr(data, "cols");
+		if (cards.Count != Total || cols.Count != Cols)
+		{
+			// 档不完整（改过格式 / 写了一半）：别摆半桌烂牌，老老实实开新局
+			GD.PushWarning("[Spider] 存档不完整，改为新开一局");
+			StartGame(level, animate: false);
+			return;
+		}
+
+		var picks = ResumeState.Arr(data, "picks");
+		for (int i = 0; i < _stockPick.Length && i < picks.Count; i++)
+			_stockPick[i] = ResumeState.Int(picks[i], _stockPick[i]);
+
+		StartGame(level, animate: false, seed: 1);   // 先把难度 / 几何 / HUD 摆好（牌是临时造的，下面整桌覆盖）
+
+		for (int id = 0; id < Total; id++)
+		{
+			int packed = ResumeState.Int(cards[id]);
+			_suit[id] = (packed >> 4) & 0xF;
+			_rank[id] = packed & 0xF;
+		}
+
+		for (int c = 0; c < Cols; c++)
+		{
+			var list = _cols[c];
+			list.Clear();
+			var src = cols[c].VariantType == Variant.Type.Array
+				? cols[c].AsGodotArray()
+				: new Godot.Collections.Array();
+			foreach (var v in src)
+			{
+				int id = ResumeState.Int(v, -1);
+				if (id >= 0 && id < Total)
+					list.Add(id);
+			}
+			_ys[c] = null!;                          // 让 RecomputeOffsets 按新牌列重算纵向偏移
+		}
+
+		var up = ResumeState.Arr(data, "up");
+		for (int id = 0; id < Total; id++)
+			_up[id] = up.Count == Total && up[id].AsBool();
+
+		_stock.Clear();
+		foreach (var v in ResumeState.Arr(data, "stock"))
+		{
+			int id = ResumeState.Int(v, -1);
+			if (id >= 0 && id < Total)
+				_stock.Add(id);
+		}
+
+		_foundation.Clear();
+		foreach (var v in ResumeState.Arr(data, "foundation"))
+			_foundation.Add(Mathf.Clamp(ResumeState.Int(v), SuitSpade, SuitDiamond));
+
+		_score = ResumeState.Int(data, "score", StartScore);
+		_moves = ResumeState.Int(data, "moves", 0);
+
+		_history.Clear();          // 撤销栈没存，只能从这步往后撤
+		_liveGame = true;
+		_phase = Phase.Play;
+		_setup.Visible = false;
+		_result.Visible = false;
+		_dealing = false;
+		_air.Clear();
+		_drag = null;
+		_hintCol = _hintIdx = _hintDst = -1;
+		_hintLeft = 0f;
+		RecomputeOffsets();
+		UpdateHud();
+		UpdateHintText();
+		Redraw();
+
+		GD.Print($"[Spider] resumed: {Levels[_levelIndex].Name} 桌上={TableCards()} " +
+				 $"牌库={_stock.Count} 成组={_foundation.Count} 分数={_score} 步数={_moves}");
+	}
+
+	/// <summary>桌上（各牌列里）一共有多少张牌。</summary>
+	private int TableCards()
+	{
+		int n = 0;
+		for (int c = 0; c < Cols; c++)
+			n += _cols[c].Count;
+		return n;
+	}
+
+	/// <summary>
+	/// 退出本场景时（换场景 / 关窗口 / 按系统返回键）把这一局写到本地。
+	/// <para>
+	/// 为什么不是每走一步就写：<see cref="ResumeState"/> 已经每 12 秒 + 切后台时写一份了，
+	/// 这里只需要补上「玩家主动回首页」这条它管不到的路（回首页会把它的档清掉）。
+	/// </para>
+	/// </summary>
+	public override void _ExitTree()
+	{
+		if (SelftestFlag.Exists())
+			return;                 // 自测别动玩家的存档
+		if (_liveGame)
+			SaveLocal(SavePath);    // 已结算的局会被 Snapshot 过滤成空字典，这里不用再判一次
+	}
+
+	private void SaveLocal(string path)
+	{
+		var snap = Snapshot();
+		if (snap.Count == 0)
+			return;
+		using var f = FileAccess.Open(path, FileAccess.ModeFlags.Write);
+		if (f == null)
+		{
+			GD.PushWarning($"[Spider] 存档写不进去：{path} err={FileAccess.GetOpenError()}");
+			return;
+		}
+		f.StoreString(Json.Stringify(snap));
+	}
+
+	private static bool TryLoadLocal(string path, out Godot.Collections.Dictionary data)
+	{
+		data = new Godot.Collections.Dictionary();
+		if (!FileAccess.FileExists(path))
+			return false;
+		using var f = FileAccess.Open(path, FileAccess.ModeFlags.Read);
+		if (f == null)
+			return false;
+		var parsed = Json.ParseString(f.GetAsText());
+		if (parsed.VariantType != Variant.Type.Dictionary)
+			return false;
+		var d = parsed.AsGodotDictionary();
+		// 版本 + 形状都要对得上才认，否则宁可当没有（旧档 / 写了一半的档）
+		if (ResumeState.Int(d, "v", 0) != 1 || ResumeState.Arr(d, "cols").Count != Cols)
+			return false;
+		data = d;
+		return true;
+	}
+
+	private static void DeleteLocal(string path)
+	{
+		if (!FileAccess.FileExists(path))
+			return;
+		DirAccess.Open("user://")?.Remove(path.GetFile());
 	}
 
 	private void Layout()
@@ -436,6 +676,8 @@ public partial class SpiderGame : Control
 		_levelIndex = Mathf.Clamp(levelIndex, 0, Levels.Length - 1);
 		_seed = seed;
 		_phase = Phase.Play;
+		_liveGame = true;
+		_pendingSave = null;              // 开了新局，之前那局就不算「待继续」了
 		_setup.Visible = false;
 		_result.Visible = false;
 
@@ -869,6 +1111,8 @@ public partial class SpiderGame : Control
 		if (_foundation.Count >= SetsToWin)
 		{
 			_phase = Phase.Win;
+			_liveGame = false;
+			DeleteLocal(SavePath);            // 打完了，别再让「继续上一局」把通关的局捞出来
 			bool record = _score > _best[_levelIndex];
 			if (record)
 			{
@@ -882,6 +1126,8 @@ public partial class SpiderGame : Control
 		if (_stock.Count == 0 && !HasAnyMove())
 		{
 			_phase = Phase.Stuck;
+			_liveGame = false;
+			DeleteLocal(SavePath);
 			ShowResult("走不动了", $"{Levels[_levelIndex].Name} · 得分 {_score}",
 				$"已收 {_foundation.Count}/8 组 · 余牌已经发完");
 		}
@@ -939,6 +1185,7 @@ public partial class SpiderGame : Control
 		_hintLeft = 0f;
 		_hintCol = _hintIdx = _hintDst = -1;
 		_phase = Phase.Play;
+		_liveGame = true;              // 从「走不动」撤回来 = 这局又活了，退出时要存
 		_result.Visible = false;
 		RecomputeOffsets();
 		UpdateHud();
@@ -1725,7 +1972,8 @@ public partial class SpiderGame : Control
 
 	private void ShowSetup()
 	{
-		_resumable = _phase == Phase.Play && _cols[0].Count > 0;
+		// 「继续」有两个来源：内存里还活着一局（换难度后回来），或者本地存档里有一局（回首页后再进来）
+		_resumable = _pendingSave != null || _liveGame;
 		_phase = Phase.Setup;
 		_drag = null;
 		_result.Visible = false;
@@ -1739,6 +1987,15 @@ public partial class SpiderGame : Control
 
 	private void ResumeGame()
 	{
+		// 本地存档那局：真把这桌牌摆回来
+		if (_pendingSave != null)
+		{
+			var data = _pendingSave;
+			_pendingSave = null;
+			Restore(data);
+			return;
+		}
+		// 内存里那局：本来就还在桌上，收掉面板就行
 		if (!_resumable)
 			return;
 		_setup.Visible = false;
@@ -1756,6 +2013,17 @@ public partial class SpiderGame : Control
 			RefreshStockRow(i);
 		}
 		_resumeButton.Visible = _resumable;
+		// 存档里的局在面板上写清楚是哪一档、走到哪一步 —— 免得玩家点了才发现不是自己想的那局
+		if (_pendingSave != null)
+		{
+			int lv = Mathf.Clamp(ResumeState.Int(_pendingSave, "level", 0), 0, Levels.Length - 1);
+			int moves = ResumeState.Int(_pendingSave, "moves", 0);
+			_resumeButton.Text = $"继续上一局（{Levels[lv].Name} · {moves} 步）";
+		}
+		else
+		{
+			_resumeButton.Text = "继续这一局";
+		}
 	}
 
 	private void ShowResult(string title, string info, string extra)
@@ -2437,6 +2705,64 @@ public partial class SpiderGame : Control
 			SaveShot("spider_board");
 		}
 
+		// ⑲ 续玩（切后台被杀那条路）：快照 → 换一局 → 恢复，整桌牌（明暗 / 牌库 / 成组 / 分数 / 步数）
+		//    必须一模一样。只比「能恢复」不算数，所以用 StateSignature 整桌压成一行来比。
+		{
+			StartGame(1, animate: false, seed: SelfTestSeed);
+			for (int i = 0; i < 8; i++)                 // 先走几步，别只测开局那种整整齐齐的局面
+			{
+				var hint = FindHint();
+				if (hint == null || !TryMove(hint.Value.Col, hint.Value.Idx, hint.Value.Dst))
+					break;
+			}
+			DealStock();                                // 顺带把发牌后的明牌/牌库也覆盖到
+			await Wait(0.05);
+
+			string before = StateSignature();
+			var snap = Snapshot();
+			StartGame(0, animate: false, seed: 1);      // 换一档重开，把现场彻底打乱
+			Restore(snap);
+			bool same = StateSignature() == before;
+			bool resumeOk = same && _phase == Phase.Play && !_setup.Visible && _liveGame;
+			GD.Print($"[SELFTEST] 续玩快照: 字段={snap.Count} 恢复后一致={same} " +
+					 $"状态={_phase} 面板={_setup.Visible} -> {resumeOk}");
+			if (!resumeOk) fails++;
+
+			// 已经分出胜负的局没什么可续的，快照必须是空的（否则下次启动会被拽回一局死棋）
+			_phase = Phase.Win;
+			bool emptyOk = Snapshot().Count == 0;
+			GD.Print($"[SELFTEST] 结算后快照为空 -> {emptyOk}");
+			if (!emptyOk) fails++;
+		}
+
+		// ⑳ 本地存档（误按返回回首页那条路）：写盘 → 换一局 → 进设置面板点「继续上一局」→ 牌面要一模一样
+		{
+			StartGame(2, animate: false, seed: SelfTestSeed);
+			for (int i = 0; i < 5; i++)
+			{
+				var hint = FindHint();
+				if (hint == null || !TryMove(hint.Value.Col, hint.Value.Idx, hint.Value.Dst))
+					break;
+			}
+			string before = StateSignature();
+			SaveLocal(SavePathTest);
+			bool written = FileAccess.FileExists(SavePathTest);
+
+			StartGame(0, animate: false, seed: 1);      // 换一局把现场打乱，模拟「退出后再进来」
+			bool loaded = TryLoadLocal(SavePathTest, out var data);
+			_pendingSave = loaded ? data : null;
+			ShowSetup();                                // 进游戏看到的就是设置面板
+			bool panelOk = _resumeButton.Visible && _resumeButton.Text.Contains("继续上一局");
+			ResumeGame();                               // 点「继续上一局」
+			bool same = loaded && StateSignature() == before;
+			DeleteLocal(SavePathTest);
+			bool cleaned = !FileAccess.FileExists(SavePathTest);
+			bool localOk = written && panelOk && same && cleaned && !_setup.Visible;
+			GD.Print($"[SELFTEST] 本地存档: 写盘={written} 读回={loaded} 面板按钮={panelOk}" +
+					 $"（\"{_resumeButton.Text}\"） 恢复后一致={same} 已清理={cleaned} -> {localOk}");
+			if (!localOk) fails++;
+		}
+
 		GD.Print(fails == 0 ? "[SELFTEST] PASSED" : $"[SELFTEST] FAILED ({fails} 项)");
 		await Wait(0.4);
 		GetTree().Quit();
@@ -2538,6 +2864,29 @@ public partial class SpiderGame : Control
 	}
 
 	private static string DescribeList(List<int> ids) => ids.Count == 0 ? "空" : string.Join(",", ids);
+
+	/// <summary>
+	/// 自测用：把整桌牌压成一行文本 —— 每列的牌（花色+点数+明暗）、牌库、成组、分数、步数。
+	/// 用「花色+点数」而不是牌号，这样恢复时牌号重新分配也不影响比较。
+	/// </summary>
+	private string StateSignature()
+	{
+		var sb = new System.Text.StringBuilder();
+		for (int c = 0; c < Cols; c++)
+		{
+			sb.Append('|');
+			foreach (int id in _cols[c])
+				sb.Append(_suit[id]).Append(_rank[id]).Append(_up[id] ? 'u' : 'd').Append(',');
+		}
+		sb.Append("|stock:");
+		foreach (int id in _stock)
+			sb.Append(_suit[id]).Append(_rank[id]).Append(',');
+		sb.Append("|found:");
+		foreach (int suit in _foundation)
+			sb.Append(suit).Append(',');
+		sb.Append("|s:").Append(_score).Append(" m:").Append(_moves);
+		return sb.ToString();
+	}
 
 	/// <summary>推一次「真·点击」给视口：按下 + 抬手，并且连引擎的模拟触摸一起推。</summary>
 	private void PushGuiClick(Vector2 pos)

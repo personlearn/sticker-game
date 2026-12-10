@@ -159,7 +159,7 @@ public partial class ResumeState : Node
 		_pendingState = new Godot.Collections.Dictionary();
 		_pendingScene = "";
 		if (_hasPending)
-			GD.Print("[Resume] cleared (back at home)");
+			GD.Print("[Resume] cleared (nothing to resume)");
 		_hasPending = false;
 		if (!FileAccess.FileExists(FilePath))
 			return;
@@ -178,6 +178,11 @@ public partial class ResumeState : Node
 	/// <summary>把<em>当前场景</em>的进度写盘。不是 IResumable 的场景（首页、选人页）直接跳过。</summary>
 	private void Commit(bool silent)
 	{
+		// 自测期间绝不写盘：自测里会大量 StartGame / Restore，
+		// 写下去就是一份假局面，下次正常启动会被它直接拽进某个游戏。
+		if (SelftestFlag.Exists())
+			return;
+
 		var tree = GetTree();
 		Node? scene = tree?.CurrentScene;
 		if (scene is not IResumable resumable)
@@ -191,6 +196,14 @@ public partial class ResumeState : Node
 		catch (Exception e)
 		{
 			GD.PushWarning($"[Resume] snapshot failed on {scene.Name}: {e.Message}");
+			return;
+		}
+
+		if (snap.Count == 0)
+		{
+			// 场景自己说「没什么可续的」（还没开局 / 已经结算）：
+			// 把旧档清掉。留着它，下次冷启动会跳回一个只能看设置面板的死场景。
+			Clear();
 			return;
 		}
 
